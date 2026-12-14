@@ -301,6 +301,45 @@ fn sql_block_comment_hint_classified_as_query_and_preserved() {
         .stdout(predicate::str::contains("1"));
 }
 
+/// Scenario: CRLF batch with script bodies runs every statement
+#[tokio::test]
+async fn sql_crlf_batch_with_script_bodies_runs_every_statement() {
+    fixtures::require_exasol!();
+    let (mut conn, schema_name) = fixtures::setup_exasol_schema("crlf_scripts").await;
+    let s = schema_name.to_uppercase();
+
+    fixtures::exapump()
+        .args(["sql", "--dsn", fixtures::DOCKER_DSN])
+        .write_stdin(format!(
+            "CREATE OR REPLACE PYTHON3 SCALAR SCRIPT {s}.FIRST() RETURNS INT AS\r\ndef run(ctx):\r\n    return 1\r\n/\r\nCREATE OR REPLACE PYTHON3 SCALAR SCRIPT {s}.SECOND() RETURNS INT AS\r\ndef run(ctx):\r\n    return 2\r\n/\r\nCOMMENT ON SCHEMA {s} IS 'after the scripts';\r\n"
+        ))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("[1/3]"))
+        .stderr(predicate::str::contains("[2/3]"))
+        .stderr(predicate::str::contains("[3/3]"));
+
+    fixtures::exapump()
+        .args([
+            "sql",
+            &format!(
+                "SELECT SCRIPT_NAME FROM EXA_ALL_SCRIPTS WHERE SCRIPT_SCHEMA = '{s}' ORDER BY 1; \
+                 SELECT SCHEMA_COMMENT FROM EXA_ALL_SCHEMAS WHERE SCHEMA_NAME = '{s}'"
+            ),
+            "--dsn",
+            fixtures::DOCKER_DSN,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("FIRST"))
+        .stdout(predicate::str::contains("SECOND"))
+        .stdout(predicate::str::contains("after the scripts"));
+
+    conn.execute_update(&format!("DROP SCHEMA IF EXISTS {s} CASCADE"))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn sql_execute_script_with_returns_table_displays_rows() {
     fixtures::require_exasol!();
