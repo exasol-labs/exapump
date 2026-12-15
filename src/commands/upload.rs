@@ -1,5 +1,14 @@
+use std::io::Read;
+
+use anyhow::Context;
+
+use exarrow_rs::ImportRowSeparator;
+
 use crate::cli::UploadArgs;
 use crate::format::FileFormat;
+
+/// Bounds memory when the file has no line feed near its start.
+const DETECT_LIMIT: u64 = 64 * 1024;
 
 /// Executes the upload command: validates input, then either previews schema or imports data.
 pub async fn run(args: UploadArgs) -> anyhow::Result<()> {
@@ -30,6 +39,31 @@ fn build_csv_inference_options(args: &UploadArgs) -> exarrow_rs::types::CsvInfer
         .with_column_name_mode(exarrow_rs::types::ColumnNameMode::Quoted)
 }
 
+/// Exasol keeps the `\r` of a CRLF file in the last column unless IMPORT is told CRLF.
+fn detect_row_separator(path: &std::path::Path) -> anyhow::Result<ImportRowSeparator> {
+    let mut prefix = Vec::new();
+    let context = || {
+        format!(
+            "failed to read {} to detect its row separator",
+            path.display()
+        )
+    };
+    std::fs::File::open(path)
+        .with_context(context)?
+        .take(DETECT_LIMIT)
+        .read_to_end(&mut prefix)
+        .with_context(context)?;
+    Ok(row_separator_of(&prefix))
+}
+
+/// The byte before the first `\n` decides; CSV quoting is ignored.
+fn row_separator_of(prefix: &[u8]) -> ImportRowSeparator {
+    match prefix.iter().position(|&b| b == b'\n') {
+        Some(i) if i > 0 && prefix[i - 1] == b'\r' => ImportRowSeparator::CRLF,
+        _ => ImportRowSeparator::LF,
+    }
+}
+
 fn print_schema(schema: &exarrow_rs::types::InferredTableSchema, table: &str) {
     println!("Columns:");
     for col in &schema.columns {
@@ -55,7 +89,9 @@ fn parquet_dry_run(path: &std::path::Path, table: &str) -> anyhow::Result<()> {
 fn csv_dry_run(path: &std::path::Path, args: &UploadArgs) -> anyhow::Result<()> {
     let options = build_csv_inference_options(args);
     let schema = exarrow_rs::types::infer_schema_from_csv(path, &options)?;
+    let row_separator = detect_row_separator(path)?;
 
+    println!("Row separator: {}", row_separator.to_sql());
     print_schema(&schema, &args.table);
 
     Ok(())
@@ -92,6 +128,7 @@ async fn parquet_import(path: &std::path::Path, args: &UploadArgs) -> anyhow::Re
 async fn csv_import(path: &std::path::Path, args: &UploadArgs) -> anyhow::Result<()> {
     let inference_options = build_csv_inference_options(args);
     let schema = exarrow_rs::types::infer_schema_from_csv(path, &inference_options)?;
+    let row_separator = detect_row_separator(path)?;
 
     let mut conn = args.conn.connect().await?;
 
@@ -106,6 +143,7 @@ async fn csv_import(path: &std::path::Path, args: &UploadArgs) -> anyhow::Result
     let mut import_options = exarrow_rs::CsvImportOptions::new()
         .column_separator(args.delimiter)
         .column_delimiter(args.quote)
+        .row_separator(row_separator)
         .skip_rows(if args.no_header { 0 } else { 1 })
         .use_tls(conn.params().use_tls);
 
@@ -120,4 +158,34 @@ async fn csv_import(path: &std::path::Path, args: &UploadArgs) -> anyhow::Result
     println!("Imported {rows} rows");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: First line ending decides the row separator
+    #[test]
+    fn detect_row_separator_from_first_line() {
+        assert_eq!(
+            row_separator_of(b"a,b\r\n1,2\r\n"),
+            ImportRowSeparator::CRLF
+        );
+        assert_eq!(row_separator_of(b"a,b\r\n1,2\n"), ImportRowSeparator::CRLF);
+        assert_eq!(row_separator_of(b"a,b\n1,2\r\n"), ImportRowSeparator::LF);
+        assert_eq!(row_separator_of(b"a,b\r1,2\r"), ImportRowSeparator::LF);
+        assert_eq!(row_separator_of(b"a,b"), ImportRowSeparator::LF);
+        assert_eq!(row_separator_of(b"\n"), ImportRowSeparator::LF);
+        assert_eq!(row_separator_of(b""), ImportRowSeparator::LF);
+    }
+
+    #[test]
+    fn detect_row_separator_reads_only_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.csv");
+        let mut bytes = vec![b'x'; DETECT_LIMIT as usize];
+        bytes.extend_from_slice(b"\r\n");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(detect_row_separator(&path).unwrap(), ImportRowSeparator::LF);
+    }
 }

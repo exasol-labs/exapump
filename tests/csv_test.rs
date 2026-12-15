@@ -2,6 +2,7 @@ mod fixtures;
 
 use predicates::prelude::*;
 
+/// Scenario: Dry-run shows inferred schema from CSV
 #[test]
 fn csv_dry_run_shows_inferred_schema() {
     let dir = tempfile::tempdir().unwrap();
@@ -19,10 +20,34 @@ fn csv_dry_run_shows_inferred_schema() {
         ])
         .assert()
         .success()
+        .stdout(predicate::str::contains("Row separator: LF"))
         .stdout(predicate::str::contains("Columns:"))
         .stdout(predicate::str::contains("\"id\""))
         .stdout(predicate::str::contains("\"name\""))
         .stdout(predicate::str::contains("\"score\""))
+        .stdout(predicate::str::contains("CREATE TABLE"));
+}
+
+/// Scenario: Dry-run shows inferred schema from CSV
+#[test]
+fn csv_dry_run_crlf_shows_row_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("orders.csv");
+    std::fs::write(&csv_path, "ORDER_ID,STATUS\r\n1,delivered\r\n").unwrap();
+
+    fixtures::exapump()
+        .args([
+            "upload",
+            csv_path.to_str().unwrap(),
+            "--table",
+            "test_schema.orders",
+            "--dsn",
+            fixtures::DUMMY_DSN,
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Row separator: CRLF"))
         .stdout(predicate::str::contains("CREATE TABLE"));
 }
 
@@ -464,6 +489,55 @@ async fn exasol_csv_flags_ignored_for_parquet() {
         .success()
         .stdout(predicate::str::contains("Imported"))
         .stdout(predicate::str::contains("rows"));
+
+    let _ = conn
+        .execute_update(&format!("DROP SCHEMA {schema_name} CASCADE"))
+        .await;
+}
+
+/// Scenario: Upload CSV file with CRLF line endings
+#[tokio::test]
+async fn exasol_csv_import_crlf_strips_carriage_return() {
+    fixtures::require_exasol!();
+
+    let (mut conn, schema_name) = fixtures::setup_exasol_schema("EXAPUMP_CRLF").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("orders.csv");
+    std::fs::write(
+        &csv_path,
+        "ORDER_ID,STATUS\r\n1,delivered\r\n2,cancelled\r\n",
+    )
+    .unwrap();
+
+    fixtures::exapump()
+        .timeout(std::time::Duration::from_secs(60))
+        .args([
+            "upload",
+            csv_path.to_str().unwrap(),
+            "--table",
+            &format!("{schema_name}.ORDERS"),
+            "--dsn",
+            fixtures::DOCKER_DSN,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Imported 2 rows"));
+
+    let rs = conn
+        .execute(&format!(
+            "SELECT \"ORDER_ID\" FROM {schema_name}.ORDERS \
+             WHERE \"STATUS\" IN ('delivered', 'cancelled') \
+             AND INSTR(\"STATUS\", CHR(13)) = 0"
+        ))
+        .await
+        .unwrap();
+    let batches = rs.fetch_all().await.unwrap();
+    let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        row_count, 2,
+        "expected both STATUS values without a trailing CR"
+    );
 
     let _ = conn
         .execute_update(&format!("DROP SCHEMA {schema_name} CASCADE"))
