@@ -197,13 +197,13 @@ impl<'a> StatementScanner<'a> {
     }
 
     /// Advance the scan cursor through a `CREATE ... SCRIPT ... AS` body. A `/`
-    /// that starts its own line (and is followed only by a newline or the end
+    /// that starts its own line (and is followed only by an LF or CRLF line ending or the end
     /// of input) is the lone-slash terminator Exasol scripts use in place of a
     /// semicolon: it is not pushed onto the current statement, and the newline
     /// that began that line is dropped along with it so the flushed body does
     /// not end with a trailing blank line.
     fn scan_script_body(&mut self, ch: char) {
-        if self.line_start && ch == '/' && matches!(self.chars.peek(), Some('\n') | None) {
+        if self.line_start && ch == '/' && self.at_line_end() {
             if self.current.ends_with('\n') {
                 self.current.pop();
             }
@@ -218,6 +218,17 @@ impl<'a> StatementScanner<'a> {
             self.line_start = true;
         } else if ch != ' ' && ch != '\t' {
             self.line_start = false;
+        }
+    }
+
+    /// Whether the cursor sits at an LF or CRLF line ending or the end of input.
+    /// A leftover `\r` is trimmed by `flush`, so it is not consumed here.
+    fn at_line_end(&self) -> bool {
+        let mut ahead = self.chars.clone();
+        match ahead.next() {
+            None | Some('\n') => true,
+            Some('\r') => matches!(ahead.next(), None | Some('\n')),
+            Some(_) => false,
         }
     }
 
@@ -896,6 +907,34 @@ mod tests {
     fn split_slash_at_end_of_input_is_not_a_comment() {
         let result = split_statements("SELECT 4 /");
         assert_eq!(result, vec!["SELECT 4 /"]);
+    }
+
+    /// Scenario: Lone slash terminator on a CRLF line ends the script body
+    #[test]
+    fn split_script_body_crlf_terminator_ends_body() {
+        let input = "CREATE PYTHON3 SCALAR SCRIPT S.A() RETURNS INT AS\r\ndef run(ctx):\r\n    return 1\r\n/\r\nCREATE PYTHON3 SCALAR SCRIPT S.B() RETURNS INT AS\r\ndef run(ctx):\r\n    return 2\r\n/\r\nCOMMENT ON SCHEMA S IS 'x';\r\n";
+        let result = split_statements(input);
+        assert_eq!(
+            result,
+            vec![
+                "CREATE PYTHON3 SCALAR SCRIPT S.A() RETURNS INT AS\r\ndef run(ctx):\r\n    return 1",
+                "CREATE PYTHON3 SCALAR SCRIPT S.B() RETURNS INT AS\r\ndef run(ctx):\r\n    return 2",
+                "COMMENT ON SCHEMA S IS 'x'",
+            ]
+        );
+    }
+
+    /// Scenario: Lone slash followed by a final carriage return ends the script body
+    #[test]
+    fn split_script_body_crlf_terminator_at_end_of_input() {
+        let result = split_statements("CREATE LUA SCRIPT S.H() AS\r\n  return 0;\r\n/\r");
+        assert_eq!(result, vec!["CREATE LUA SCRIPT S.H() AS\r\n  return 0;"]);
+    }
+
+    #[test]
+    fn split_script_body_slash_cr_mid_input_stays_body() {
+        let result = split_statements("CREATE LUA SCRIPT S.H() AS\n/\rx;\n/\n");
+        assert_eq!(result, vec!["CREATE LUA SCRIPT S.H() AS\n/\rx;"]);
     }
 
     // --- strip_comments tests ---
